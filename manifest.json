@@ -1,0 +1,9 @@
+{
+  "id": "second-opinion",
+  "name": "Second opinion",
+  "version": "1.0.0",
+  "author": "Kothar",
+  "description": "A reviewer on a different engine checks a finished change or answer and reports back, like any subagent.",
+  "api": 1,
+  "uses": ["commands","events","instructions","memory","permissions","readChats","sendMessages","tools"]
+}
