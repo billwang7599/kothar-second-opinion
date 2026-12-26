@@ -56,7 +56,7 @@ export function reviewTask(template: string, what: string, focus?: string): stri
 // The reviewer chats this extension started, so their turns stay read only: a mark in each reviewer's own chat folder
 // (host.chatStorage), which goes with the chat. Reviewers marked before that are in the extension's own REVIEWERS list,
 // read until they're gone.
-const reviewers = (host: ExtensionHost) => {
+const marks = (host: ExtensionHost) => {
   const legacy = (): string[] => {
     try {
       const ids = JSON.parse(host.storage.read(REVIEWERS) ?? '[]') as unknown
@@ -85,14 +85,53 @@ const reviewers = (host: ExtensionHost) => {
   }
 }
 
+// Starts reviewers and knows them from before their first turn. createChat sends the task itself, so Kothar can take the
+// chat away again when the task can't be sent; the first turn may then begin before createChat returns. Kothar calls
+// onChatCreated for the new chat before it sends the task, so that's where it's marked (created).
+function openReviewers() {
+  // Whose reviewer is being made: set only while createChat runs, which is synchronous.
+  let startingFor: string | undefined
+  // This run's reviewers, so one whose mark couldn't be written is read only all the same.
+  const known = new Set<string>()
+  return {
+    has: (host: ExtensionHost, id: string) => known.has(id) || marks(host).has(id),
+    created(host: ExtensionHost, chat: ChatSummary) {
+      if (startingFor === undefined || chat.parentId !== startingFor || chat.name !== NAME) return
+      known.add(chat.id)
+      marks(host).add(chat.id)
+    },
+    removed(host: ExtensionHost, id: string) {
+      known.delete(id)
+      marks(host).drop(id)
+    },
+    /** A new reviewer below the chat, sent its task. Throws why it can't start. */
+    start(host: ExtensionHost, chat: ChatSummary, task: string): string {
+      startingFor = chat.id
+      let id: string
+      try {
+        id = host.createChat({ parentId: chat.id, name: NAME, role: ROLE, avoidEngine: chat.engine, checkout: 'shared', task }).id
+      } finally {
+        startingFor = undefined
+      }
+      if (marks(host).has(id)) return id
+      // Kothar only logs what onChatCreated throws. Without its mark it could edit after a restart, so it doesn't go on.
+      known.add(id)
+      try {
+        marks(host).add(id)
+      } catch (error) {
+        host.interrupt(id)
+        throw error
+      }
+      return id
+    },
+  }
+}
+type Reviewers = ReturnType<typeof openReviewers>
+
 /** Starts a reviewer below the chat; what the asker is told about it. */
-export function startReview(host: ExtensionHost, chat: ChatSummary, what: string, focus?: string) {
+function startReview(reviewers: Reviewers, host: ExtensionHost, chat: ChatSummary, what: string, focus?: string) {
   if (!what.trim()) throw new Error('Say what to review.')
-  const task = reviewTask(promptOf(host, 'reviewer'), what, focus)
-  // Its task goes once it's known as a reviewer, so its first turn is read only too.
-  const { id } = host.createChat({ parentId: chat.id, name: NAME, role: ROLE, avoidEngine: chat.engine, checkout: 'shared' })
-  reviewers(host).add(id)
-  host.send(id, task)
+  const id = reviewers.start(host, chat, reviewTask(promptOf(host, 'reviewer'), what, focus))
   const started = host.chat(id)
   const engine = started?.runEngine ?? started?.engine ?? chat.engine
   const on = started?.model ? `${engine} · ${started.model}` : engine
@@ -114,6 +153,7 @@ const userChat = (chat: ChatSummary & { worker?: boolean }) => !chat.worker
 const hasReply = (host: ExtensionHost, chat: ChatDetail) => host.messages(chat.id).some((m) => m.kind === 'talk')
 
 export function createSecondOpinion(): Extension {
+  const reviewers = openReviewers()
   return {
     id: 'second-opinion',
     name: 'Second opinion',
@@ -147,7 +187,7 @@ export function createSecondOpinion(): Extension {
         run(input, { caller, host }) {
           const what = typeof input.what === 'string' ? input.what : ''
           const focus = typeof input.focus === 'string' ? input.focus : undefined
-          return startReview(host, caller, what, focus).message
+          return startReview(reviewers, host, caller, what, focus).message
         },
       },
     ],
@@ -160,18 +200,22 @@ export function createSecondOpinion(): Extension {
         shown: (chat) => userChat(chat),
         run(chat, { host }) {
           if (!hasReply(host, chat)) throw new Error('There’s no reply in this chat to review yet.')
-          if (startReview(host, chat, LAST_TURN).sameEngine) host.note(chat.id, SAME_ENGINE_NOTE)
+          if (startReview(reviewers, host, chat, LAST_TURN).sameEngine) host.note(chat.id, SAME_ENGINE_NOTE)
         },
       },
     ],
 
     turnOptions(chat, { host }) {
-      if (!chat.worker || !reviewers(host).has(chat.id)) return undefined
+      if (!chat.worker || !reviewers.has(host, chat.id)) return undefined
       return { readOnly: true, reason: promptOf(host, 'read-only-reason') }
     },
 
+    onChatCreated(chat, { host }) {
+      reviewers.created(host, chat)
+    },
+
     onChatRemoved(chat, { host }) {
-      reviewers(host).drop(chat.id)
+      reviewers.removed(host, chat.id)
     },
   }
 }
