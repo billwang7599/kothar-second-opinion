@@ -8,7 +8,7 @@ import { startCore } from '@kothar/core/main'
 import type { ChatEntry, ClientMessage, SessionOptions } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { until } from '@kothar/core/test-wait'
-import secondOpinion, { COMMAND, createSecondOpinion, LAST_TURN, PROMPTS, reviewTask, ROLE, TOOL } from './index.ts'
+import secondOpinion, { COMMAND, createSecondOpinion, LAST_TURN, PROMPTS, reviewTask, ROLE, SAME_ENGINE_NOTE, TOOL } from './index.ts'
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
@@ -52,6 +52,14 @@ async function start(review: { engine: string; model: string }[]) {
   const entries = (id: string) => host!.read(id) as unknown as ChatEntry[]
   return { core, garage, handle, host: () => host!, space, detail, entries, sessions, extension }
 }
+
+type Started = Awaited<ReturnType<typeof start>>
+// The space's first message, replied to.
+async function reply(t: Started) {
+  t.handle({ type: 'chat.send', chatId: t.space, text: 'Fix the login bug' })
+  await until(() => t.detail(t.space).status === 'idle' && t.host().messages(t.space).some((m) => m.kind === 'talk'))
+}
+const notes = (t: Started) => t.entries(t.space).flatMap((e) => (e.type === 'extension.note' ? [e.text] : []))
 
 describe('Second opinion', () => {
   it('is off by default and declares one Review model list', () => {
@@ -117,6 +125,14 @@ describe('Second opinion', () => {
     const reviewer = t.core.chats().find((c) => c.parentId === t.space)!
     expect(t.detail(reviewer.id)).toMatchObject({ engine: 'alpha', model: 'fake-large' })
     expect(said).toContain('the same engine as this chat')
+    expect(said).toContain('Settings → Engines → Models → Review')
+  })
+
+  it('says so in the chat when the palette’s reviewer runs on the same engine', async () => {
+    const t = await start([{ engine: 'alpha', model: 'fake-large' }])
+    await reply(t)
+    await t.extension.commands!.find((c) => c.id === COMMAND)!.run(t.detail(t.space), { host: t.host(), values: {} })
+    expect(notes(t)).toEqual([SAME_ENGINE_NOTE])
   })
 
   it('reviews the last turn from the palette, once the chat has a reply', async () => {
@@ -125,16 +141,17 @@ describe('Second opinion', () => {
     const context = { host: t.host(), values: {} }
     expect(() => command.run(t.detail(t.space), context)).toThrow(/no reply/)
 
-    t.handle({ type: 'chat.send', chatId: t.space, text: 'Fix the login bug' })
-    await until(() => t.detail(t.space).status === 'idle' && t.host().messages(t.space).some((m) => m.kind === 'talk'))
+    await reply(t)
     await command.run(t.detail(t.space), context)
     const reviewer = t.core.chats().find((c) => c.parentId === t.space)!
     expect(reviewer).toMatchObject({ engine: 'beta', role: 'review' })
     const task = t.entries(reviewer.id).find((e) => e.type === 'user.message') as { text?: string } | undefined
     expect(task?.text ?? '').toContain(`Review: ${LAST_TURN}`)
+    // On another engine, there's nothing to say.
+    expect(notes(t)).toEqual([])
   })
 
-  it('adds its Review list to Settings → Models only while it’s on', async () => {
+  it('adds its Review list to Settings → Engines → Models only while it’s on', async () => {
     const t = await start([])
     const info = () => t.core.extensions().find((e) => e.id === 'second-opinion')!
     expect(info().modelRoles).toEqual([expect.objectContaining({ id: 'review', label: 'Review' })])

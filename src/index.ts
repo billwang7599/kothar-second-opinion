@@ -1,9 +1,9 @@
 import type { ChatDetail, ChatSummary, Extension, ExtensionHost, ExtensionPrompt } from '@kothar/extension-api'
 
 // Second opinion: a subagent on another engine reviews a finished change or answer, and reports back like any
-// subagent. It runs on the Review model list (Settings → Models), on the first model there whose engine isn't the
-// asking chat's (NewChatSpec.avoidEngine); only when none is does it run on the same engine, and says so. Its turns are
-// read only (turnOptions), so it reviews and never edits.
+// subagent. It runs on the Review model list (Settings → Engines → Models), on the first model there whose engine
+// isn't the asking chat's (NewChatSpec.avoidEngine); only when none is does it run on the same engine, and says so. Its
+// turns are read only (turnOptions), so it reviews and never edits.
 
 export const ROLE = 'review'
 export const TOOL = 'second_opinion'
@@ -13,6 +13,11 @@ const REVIEWERS = 'reviewers.json'
 // The mark in a reviewer's chat folder.
 const REVIEWER_MARK = 'second-opinion/reviewer.json'
 const NAME = 'Second opinion'
+const REVIEW_LIST = 'Settings → Engines → Models → Review'
+
+// What the user is told when the command's reviewer had no other engine to run on.
+export const SAME_ENGINE_NOTE =
+  `This second opinion runs on the same engine as this chat, since no model in ${REVIEW_LIST} runs on another one.`
 
 export const LAST_TURN = 'the last turn in this chat: the user’s latest message and the reply to it, with any changes it made'
 
@@ -98,8 +103,8 @@ export function startReview(host: ExtensionHost, chat: ChatSummary, what: string
     ...(started?.model && { model: started.model }),
     sameEngine,
     message: sameEngine
-      ? `Started a second opinion (${id}) on ${on}, the same engine as this chat: no model in the Review list ` +
-        '(Settings → Models) runs on another engine. Its report comes back to you as a message; don’t poll it.'
+      ? `Started a second opinion (${id}) on ${on}, the same engine as this chat: no model in ` +
+        `${REVIEW_LIST} runs on another engine. Its report comes back to you as a message; don’t poll it.`
       : `Started a second opinion (${id}) on ${on}. Its report comes back to you as a message; don’t poll it.`,
   }
 }
@@ -116,8 +121,8 @@ export function createSecondOpinion(): Extension {
     docs: 'https://kothar.sh/docs/extensions/#second-opinion',
     description:
       'A reviewer on a different engine checks a finished change or answer and reports back, like any subagent. Ask the ' +
-      'agent for a second opinion, or use Get a second opinion in the command palette. Pick its models in Settings → ' +
-      'Models → Review.',
+      'agent for a second opinion, or use Get a second opinion in the command palette. Pick its models in ' +
+      `${REVIEW_LIST}.`,
     enabledByDefault: false,
     modelRoles: [{ id: ROLE, label: 'Review', description: 'Second opinions. The first model on another engine than the chat’s is used.' }],
     prompts: PROMPTS,
@@ -155,7 +160,7 @@ export function createSecondOpinion(): Extension {
         shown: (chat) => userChat(chat),
         run(chat, { host }) {
           if (!hasReply(host, chat)) throw new Error('There’s no reply in this chat to review yet.')
-          startReview(host, chat, LAST_TURN)
+          if (startReview(host, chat, LAST_TURN).sameEngine) host.note(chat.id, SAME_ENGINE_NOTE)
         },
       },
     ],
