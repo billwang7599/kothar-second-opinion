@@ -1,9 +1,9 @@
 import type { ChatDetail, ChatSummary, Extension, ExtensionHost, ExtensionPrompt } from '@kothar/extension-api'
 
 // Second opinion: a subagent on another engine reviews a finished change or answer, and reports back like any
-// subagent. It runs on the Review model list (Settings → Models), on the first model there whose engine isn't the
-// asking chat's (NewChatSpec.avoidEngine); only when none is does it run on the same engine, and says so. Its turns are
-// read only (turnOptions), so it reviews and never edits.
+// subagent. It runs on the Review model list (Settings → Engines → Models), on the first model there whose engine
+// isn't the asking chat's (NewChatSpec.avoidEngine); only when none is does it run on the same engine, and says so. Its
+// turns are read only (turnOptions), so it reviews and never edits.
 
 export const ROLE = 'review'
 export const TOOL = 'second_opinion'
@@ -13,6 +13,11 @@ const REVIEWERS = 'reviewers.json'
 // The mark in a reviewer's chat folder.
 const REVIEWER_MARK = 'second-opinion/reviewer.json'
 const NAME = 'Second opinion'
+const REVIEW_LIST = 'Settings → Engines → Models → Review'
+
+// What the user is told when the command's reviewer had no other engine to run on.
+export const SAME_ENGINE_NOTE =
+  `This second opinion runs on the same engine as this chat, since no model in ${REVIEW_LIST} runs on another one.`
 
 export const LAST_TURN = 'the last turn in this chat: the user’s latest message and the reply to it, with any changes it made'
 
@@ -51,7 +56,7 @@ export function reviewTask(template: string, what: string, focus?: string): stri
 // The reviewer chats this extension started, so their turns stay read only: a mark in each reviewer's own chat folder
 // (host.chatStorage), which goes with the chat. Reviewers marked before that are in the extension's own REVIEWERS list,
 // read until they're gone.
-const reviewers = (host: ExtensionHost) => {
+const marks = (host: ExtensionHost) => {
   const legacy = (): string[] => {
     try {
       const ids = JSON.parse(host.storage.read(REVIEWERS) ?? '[]') as unknown
@@ -80,14 +85,53 @@ const reviewers = (host: ExtensionHost) => {
   }
 }
 
+// Starts reviewers and knows them from before their first turn. createChat sends the task itself, so Kothar can take the
+// chat away again when the task can't be sent; the first turn may then begin before createChat returns. Kothar calls
+// onChatCreated for the new chat before it sends the task, so that's where it's marked (created).
+function openReviewers() {
+  // Whose reviewer is being made: set only while createChat runs, which is synchronous.
+  let startingFor: string | undefined
+  // This run's reviewers, so one whose mark couldn't be written is read only all the same.
+  const known = new Set<string>()
+  return {
+    has: (host: ExtensionHost, id: string) => known.has(id) || marks(host).has(id),
+    created(host: ExtensionHost, chat: ChatSummary) {
+      if (startingFor === undefined || chat.parentId !== startingFor || chat.name !== NAME) return
+      known.add(chat.id)
+      marks(host).add(chat.id)
+    },
+    removed(host: ExtensionHost, id: string) {
+      known.delete(id)
+      marks(host).drop(id)
+    },
+    /** A new reviewer below the chat, sent its task. Throws why it can't start. */
+    start(host: ExtensionHost, chat: ChatSummary, task: string): string {
+      startingFor = chat.id
+      let id: string
+      try {
+        id = host.createChat({ parentId: chat.id, name: NAME, role: ROLE, avoidEngine: chat.engine, checkout: 'shared', task }).id
+      } finally {
+        startingFor = undefined
+      }
+      if (marks(host).has(id)) return id
+      // Kothar only logs what onChatCreated throws. Without its mark it could edit after a restart, so it doesn't go on.
+      known.add(id)
+      try {
+        marks(host).add(id)
+      } catch (error) {
+        host.interrupt(id)
+        throw error
+      }
+      return id
+    },
+  }
+}
+type Reviewers = ReturnType<typeof openReviewers>
+
 /** Starts a reviewer below the chat; what the asker is told about it. */
-export function startReview(host: ExtensionHost, chat: ChatSummary, what: string, focus?: string) {
+function startReview(reviewers: Reviewers, host: ExtensionHost, chat: ChatSummary, what: string, focus?: string) {
   if (!what.trim()) throw new Error('Say what to review.')
-  const task = reviewTask(promptOf(host, 'reviewer'), what, focus)
-  // Its task goes once it's known as a reviewer, so its first turn is read only too.
-  const { id } = host.createChat({ parentId: chat.id, name: NAME, role: ROLE, avoidEngine: chat.engine, checkout: 'shared' })
-  reviewers(host).add(id)
-  host.send(id, task)
+  const id = reviewers.start(host, chat, reviewTask(promptOf(host, 'reviewer'), what, focus))
   const started = host.chat(id)
   const engine = started?.runEngine ?? started?.engine ?? chat.engine
   const on = started?.model ? `${engine} · ${started.model}` : engine
@@ -98,8 +142,8 @@ export function startReview(host: ExtensionHost, chat: ChatSummary, what: string
     ...(started?.model && { model: started.model }),
     sameEngine,
     message: sameEngine
-      ? `Started a second opinion (${id}) on ${on}, the same engine as this chat: no model in the Review list ` +
-        '(Settings → Models) runs on another engine. Its report comes back to you as a message; don’t poll it.'
+      ? `Started a second opinion (${id}) on ${on}, the same engine as this chat: no model in ` +
+        `${REVIEW_LIST} runs on another engine. Its report comes back to you as a message; don’t poll it.`
       : `Started a second opinion (${id}) on ${on}. Its report comes back to you as a message; don’t poll it.`,
   }
 }
@@ -109,6 +153,7 @@ const userChat = (chat: ChatSummary & { worker?: boolean }) => !chat.worker
 const hasReply = (host: ExtensionHost, chat: ChatDetail) => host.messages(chat.id).some((m) => m.kind === 'talk')
 
 export function createSecondOpinion(): Extension {
+  const reviewers = openReviewers()
   return {
     id: 'second-opinion',
     name: 'Second opinion',
@@ -116,8 +161,8 @@ export function createSecondOpinion(): Extension {
     docs: 'https://kothar.sh/docs/extensions/#second-opinion',
     description:
       'A reviewer on a different engine checks a finished change or answer and reports back, like any subagent. Ask the ' +
-      'agent for a second opinion, or use Get a second opinion in the command palette. Pick its models in Settings → ' +
-      'Models → Review.',
+      'agent for a second opinion, or use Get a second opinion in the command palette. Pick its models in ' +
+      `${REVIEW_LIST}.`,
     enabledByDefault: false,
     modelRoles: [{ id: ROLE, label: 'Review', description: 'Second opinions. The first model on another engine than the chat’s is used.' }],
     prompts: PROMPTS,
@@ -142,7 +187,7 @@ export function createSecondOpinion(): Extension {
         run(input, { caller, host }) {
           const what = typeof input.what === 'string' ? input.what : ''
           const focus = typeof input.focus === 'string' ? input.focus : undefined
-          return startReview(host, caller, what, focus).message
+          return startReview(reviewers, host, caller, what, focus).message
         },
       },
     ],
@@ -155,18 +200,22 @@ export function createSecondOpinion(): Extension {
         shown: (chat) => userChat(chat),
         run(chat, { host }) {
           if (!hasReply(host, chat)) throw new Error('There’s no reply in this chat to review yet.')
-          startReview(host, chat, LAST_TURN)
+          if (startReview(reviewers, host, chat, LAST_TURN).sameEngine) host.note(chat.id, SAME_ENGINE_NOTE)
         },
       },
     ],
 
     turnOptions(chat, { host }) {
-      if (!chat.worker || !reviewers(host).has(chat.id)) return undefined
+      if (!chat.worker || !reviewers.has(host, chat.id)) return undefined
       return { readOnly: true, reason: promptOf(host, 'read-only-reason') }
     },
 
+    onChatCreated(chat, { host }) {
+      reviewers.created(host, chat)
+    },
+
     onChatRemoved(chat, { host }) {
-      reviewers(host).drop(chat.id)
+      reviewers.removed(host, chat.id)
     },
   }
 }

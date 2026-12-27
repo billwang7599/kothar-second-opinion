@@ -6,7 +6,8 @@ A reviewer on a different engine checks a finished change or answer and reports 
 
 ## Installing it
 
-In Kothar, open Settings → Extensions, turn on Community extensions, and install Second opinion from the Marketplace.
+In Kothar 0.6.0 or later, open Settings → Marketplace, turn on Community extensions, install Second opinion and
+restart Kothar.
 It's a community extension: it uses only Kothar's public
 [extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts), the same one
 anyone's extension uses. `manifest.json` lists everything it does through that API (`uses`), and Kothar shows that
