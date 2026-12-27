@@ -10,7 +10,8 @@ import { requireKothar } from './kothar.mjs'
 const kothar = requireKothar()
 const core = (file) => import(pathToFileURL(join(kothar, 'packages/core/src', file)).href)
 const { checkExtensionManifest, MAX_EXTENSION_BYTES } = await core('catalog-check.ts')
-const { usesOf, nodeUsesOf, HOST_USES, FREE_HOST_CALLS } = await core('extensions.ts')
+const { usesOf, HOST_USES, FREE_HOST_CALLS } = await core('extension-uses.ts')
+const { nodeUsesOf, hostCallsOf } = await core('main-scan.ts')
 
 const fail = (message) => {
   console.error(`FAIL ${message}`)
@@ -45,7 +46,7 @@ if (extension.id !== manifest.id) fail(`the extension's id "${extension.id}" isn
 
 // Host calls, read from the text: every one main.mjs makes must be free or listed. The code rarely calls the host by
 // that name alone (const h = context.host, spaceOf(context.host, id), { host: h }), so this reads the TypeScript source
-// too, where a host is typed ExtensionHost, as well as Kothar's own reading of main.mjs when its source has one.
+// too, where a host is typed ExtensionHost, as well as Kothar's own reading of main.mjs.
 const sourceFiles = (dir) =>
   readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name)
@@ -60,11 +61,10 @@ const typedHostCalls = (text) => {
   const list = [...names].map((name) => name.replace(/\$/g, '\\$')).join('|')
   return [...text.matchAll(new RegExp(`(?:(?<![\\w$.])(?:${list})|\\.host)\\s*\\??\\.\\s*(\\w+)`, 'g'))].map((m) => m[1])
 }
-const { hostCallsOf } = await core('extensions.ts')
 const calls = [
   ...new Set([
     ...[...source.matchAll(/\bhost\??\.(\w+)/g)].map((m) => m[1]),
-    ...(hostCallsOf ? hostCallsOf(source) : []),
+    ...hostCallsOf(source),
     ...sourceFiles('src').flatMap((file) => typedHostCalls(readFileSync(file, 'utf8'))).filter((call) => call in HOST_USES),
   ]),
 ]
